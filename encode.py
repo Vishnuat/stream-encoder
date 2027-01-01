@@ -10,7 +10,7 @@ import sys
 from upload import upload_gofile
 
 PRESETS = {
-    "1080p": {"height": 1080, "default_mb": 3000, "audio_kbps": 128},
+    "1080p": {"height": 1080, "default_mb": 3000, "audio_kbps": 192},
     "720p":  {"height": 720,  "default_mb": 1500, "audio_kbps": 128},
     "480p":  {"height": 480,  "default_mb": 700,  "audio_kbps": 96},
     "700mb": {"height": 480,  "default_mb": 700,  "audio_kbps": 96},
@@ -212,7 +212,7 @@ def run_wizard(args, audio_streams: list[dict], duration: float):
         args.preset = p_in
 
     if audio_streams:
-        audio_mode = prompt_str("Audio mode (all/copy/first/select/none)", args.audio_mode).lower()
+        audio_mode = prompt_str("Audio mode (all/first/select/none)", args.audio_mode).lower()
         if audio_mode in {"all", "copy", "first", "select", "none"}:
             args.audio_mode = audio_mode
 
@@ -220,9 +220,9 @@ def run_wizard(args, audio_streams: list[dict], duration: float):
             tracks_in = prompt_str("Audio track indices (comma separated, e.g. 0,1)", args.audio_tracks or "0")
             args.audio_tracks = tracks_in
 
-        if args.audio_mode in {"all", "first", "select"}:
+        if args.audio_mode != "none":
             a_bitrate_default = str(args.audio_bitrate or PRESETS[args.quality]["audio_kbps"])
-            a_in = prompt_str("Audio bitrate kbps per track", a_bitrate_default)
+            a_in = prompt_str("Audio bitrate kbps per track (2ch AAC)", a_bitrate_default)
             args.audio_bitrate = int(a_in)
     else:
         args.audio_mode = "none"
@@ -261,7 +261,7 @@ def build_audio_args(args, audio_streams: list[dict], default_kbps: int) -> tupl
         return ["-an"], 0.0
 
     selected_indices: list[int] = []
-    if args.audio_mode == "all":
+    if args.audio_mode in {"all", "copy"}:
         selected_indices = [a["audio_idx"] for a in audio_streams]
     elif args.audio_mode == "first":
         selected_indices = [audio_streams[0]["audio_idx"]]
@@ -280,12 +280,8 @@ def build_audio_args(args, audio_streams: list[dict], default_kbps: int) -> tupl
     for idx in selected_indices:
         map_args.extend(["-map", f"0:a:{idx}?"])
 
-    if args.audio_mode == "copy":
-        # Conservative estimate (~192k per copied track) so video bitrate doesn't get starved
-        return map_args + ["-c:a", "copy"], float(len(selected_indices) * 192)
-
     kbps = args.audio_bitrate or default_kbps
-    return map_args + ["-c:a", "aac", "-b:a", f"{kbps}k"], float(len(selected_indices) * kbps)
+    return map_args + ["-c:a", "aac", "-ac", "2", "-b:a", f"{kbps}k"], float(len(selected_indices) * kbps)
 
 
 def main():
@@ -306,10 +302,10 @@ def main():
     parser.add_argument("-o", "--output", help="Output filename")
     parser.add_argument("--threads", type=int, default=0, help="Limit ffmpeg threads (0 = auto)")
 
-    # Audio options
+    # Audio options (always AAC 2ch stereo when enabled)
     parser.add_argument("--audio-mode", choices=["all", "copy", "first", "select", "none"], default="all")
     parser.add_argument("--audio-tracks", help="Comma-separated audio indices for --audio-mode select")
-    parser.add_argument("--audio-bitrate", type=int, help="Audio bitrate in kbps per track (AAC modes)")
+    parser.add_argument("--audio-bitrate", type=int, help="Audio bitrate in kbps per track (2ch AAC)")
 
     # Watermark options
     parser.add_argument("--watermark", help="Watermark text (e.g. 'TG - @VC_Movie')")
@@ -401,7 +397,7 @@ def main():
 
     print(
         f"[INFO] Source={'URL' if remote_input else 'FILE'} | Quality={args.quality} | Target={target_mb}MB | "
-        f"Duration={duration:.1f}s | V={v_kbps}k | AudioBudget={audio_total_kbps:.0f}k | Preset={args.preset}"
+        f"Duration={duration:.1f}s | V={v_kbps}k | AudioBudget={audio_total_kbps:.0f}k (AAC 2ch) | Preset={args.preset}"
     )
     if wm_meta:
         print(
