@@ -25,11 +25,25 @@ DEFAULT_FONTS = [
 ]
 
 
-def probe_media(url: str) -> tuple[float, list[dict]]:
+def is_http_url(source: str) -> bool:
+    return source.strip().lower().startswith(("http://", "https://"))
+
+
+def resolve_input_source(source: str) -> str:
+    src = source.strip()
+    if is_http_url(src):
+        return src
+    expanded = os.path.abspath(os.path.expanduser(src))
+    if not os.path.exists(expanded):
+        sys.exit(f"Input file not found: {expanded}")
+    return expanded
+
+
+def probe_media(source: str) -> tuple[float, list[dict]]:
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title",
-        "-of", "json", url,
+        "-of", "json", source,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout)
@@ -184,7 +198,6 @@ def run_wizard(args, audio_streams: list[dict], duration: float):
     else:
         print("Audio tracks found: none")
 
-    q_choices = ["1080p", "720p", "480p", "700mb", "400mb", "250mb"]
     q_in = prompt_str("Quality (1080p/720p/480p/700mb/400mb/250mb)", args.quality).lower()
     if q_in in PRESETS:
         args.quality = q_in
@@ -277,9 +290,9 @@ def build_audio_args(args, audio_streams: list[dict], default_kbps: int) -> tupl
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Stream-encode a direct video URL interactively or via CLI flags."
+        description="Encode a direct video URL or local file interactively or via CLI flags."
     )
-    parser.add_argument("url", help="Direct HTTP/HTTPS video URL")
+    parser.add_argument("url", help="Direct HTTP/HTTPS video URL or local file path")
     parser.add_argument("gofile_token_pos", nargs="?", help="Optional Gofile token as 2nd positional arg")
 
     parser.add_argument("-q", "--quality", choices=list(PRESETS.keys()), default="720p")
@@ -330,7 +343,10 @@ def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         sys.exit("ffmpeg / ffprobe not found in PATH")
 
-    probed_duration, audio_streams = probe_media(args.url)
+    input_source = resolve_input_source(args.url)
+    remote_input = is_http_url(input_source)
+
+    probed_duration, audio_streams = probe_media(input_source)
     duration = args.duration if args.duration else probed_duration
 
     if not args.non_interactive:
@@ -345,8 +361,8 @@ def main():
     maxrate = int(v_kbps * 1.15)
     bufsize = int(v_kbps * 2.0)
 
-    out_file = args.output or f"out_{args.quality}_{int(target_mb)}mb.mp4"
-    out_dir = os.path.dirname(os.path.abspath(out_file))
+    out_file = os.path.abspath(os.path.expanduser(args.output or f"out_{args.quality}_{int(target_mb)}mb.mp4"))
+    out_dir = os.path.dirname(out_file)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
@@ -363,10 +379,11 @@ def main():
         video_duration=duration,
     )
 
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "warning", "-stats",
-        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-        "-i", args.url,
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-stats"]
+    if remote_input:
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+    cmd.extend([
+        "-i", input_source,
         "-map", "0:v:0",
         "-vf", vf,
         "-c:v", "libx264",
@@ -378,12 +395,12 @@ def main():
         *audio_args,
         "-movflags", "+faststart",
         "-y", out_file,
-    ]
+    ])
     if args.threads > 0:
         cmd.extend(["-threads", str(args.threads)])
 
     print(
-        f"[INFO] Quality={args.quality} | Target={target_mb}MB | "
+        f"[INFO] Source={'URL' if remote_input else 'FILE'} | Quality={args.quality} | Target={target_mb}MB | "
         f"Duration={duration:.1f}s | V={v_kbps}k | AudioBudget={audio_total_kbps:.0f}k | Preset={args.preset}"
     )
     if wm_meta:
