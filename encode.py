@@ -12,6 +12,7 @@ from upload import upload_gofile
 PRESETS = {
     "1080p": {"height": 1080, "default_mb": 3000, "audio_kbps": 128},
     "720p":  {"height": 720,  "default_mb": 1500, "audio_kbps": 128},
+    "480p":  {"height": 480,  "default_mb": 700,  "audio_kbps": 96},
     "700mb": {"height": 480,  "default_mb": 700,  "audio_kbps": 96},
     "400mb": {"height": 480,  "default_mb": 400,  "audio_kbps": 96},
     "250mb": {"height": 360,  "default_mb": 250,  "audio_kbps": 64},
@@ -24,23 +25,40 @@ DEFAULT_FONTS = [
 ]
 
 
-def probe_duration(url: str) -> float:
+def probe_media(url: str) -> tuple[float, list[dict]]:
     cmd = [
         "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
+        "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title",
         "-of", "json", url,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout)
-    dur = float(data["format"]["duration"])
+
+    dur = float(data.get("format", {}).get("duration", 0) or 0)
     if dur <= 0:
         raise ValueError("Invalid duration from ffprobe")
-    return dur
+
+    audio_streams = []
+    audio_idx = 0
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "audio":
+            tags = s.get("tags") or {}
+            audio_streams.append({
+                "audio_idx": audio_idx,
+                "stream_index": s.get("index"),
+                "codec": s.get("codec_name", "unknown"),
+                "channels": s.get("channels", "?"),
+                "lang": tags.get("language", "und"),
+                "title": tags.get("title", ""),
+            })
+            audio_idx += 1
+
+    return dur, audio_streams
 
 
-def calc_video_kbps(target_mb: float, duration_sec: float, audio_kbps: int) -> int:
+def calc_video_kbps(target_mb: float, duration_sec: float, audio_total_kbps: float) -> int:
     total_kbps = (target_mb * 8192.0) / duration_sec
-    video_kbps = int(total_kbps - audio_kbps)
+    video_kbps = int(total_kbps - audio_total_kbps)
     return max(video_kbps, 150)
 
 
@@ -64,7 +82,6 @@ def pick_random_window(
     safe_max = max(safe_min, min(max_dur, duration * 0.2 if duration > 0 else max_dur))
     wm_dur = round(rng.uniform(safe_min, safe_max), 2)
 
-    # Keep away from the very beginning and very end (middle 10% to 85% window)
     start_low = max(10.0, duration * 0.10)
     start_high = max(start_low + 1.0, duration * 0.85 - wm_dur)
     if start_high <= start_low:
@@ -132,9 +149,7 @@ def build_vf(
         escaped_text = escape_drawtext(watermark)
 
         dt = (
-            f"drawtext={escaped_text}"
-            if False
-            else f"drawtext=text='{escaped_text}'{font_part}"
+            f"drawtext=text='{escaped_text}'{font_part}"
             f":{xy}"
             f":fontsize={fontsize}"
             f":fontcolor=white@0.65"
@@ -153,11 +168,120 @@ def build_vf(
     return ",".join(filters), wm_meta
 
 
+def prompt_str(label: str, default: str | None = None) -> str:
+    suffix = f" [{default}]" if default is not None and default != "" else ""
+    val = input(f"{label}{suffix}: ").strip()
+    return val if val else (default or "")
+
+
+def run_wizard(args, audio_streams: list[dict], duration: float):
+    print("\n--- Interactive Encode Setup ---")
+    print(f"Detected duration: {duration:.1f}s ({duration/60:.1f} min)")
+    if audio_streams:
+        print("Audio tracks found:")
+        for a in audio_streams:
+            print(f"  [{a['audio_idx']}] lang={a['lang']} codec={a['codec']} ch={a['channels']} {a['title']}")
+    else:
+        print("Audio tracks found: none")
+
+    q_choices = ["1080p", "720p", "480p", "700mb", "400mb", "250mb"]
+    q_in = prompt_str("Quality (1080p/720p/480p/700mb/400mb/250mb)", args.quality).lower()
+    if q_in in PRESETS:
+        args.quality = q_in
+
+    default_mb = args.size_mb if args.size_mb else PRESETS[args.quality]["default_mb"]
+    size_in = prompt_str("Target size in MB", str(int(default_mb)))
+    args.size_mb = float(size_in)
+
+    preset_choices = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"]
+    p_in = prompt_str("Preset (ultrafast/superfast/veryfast/faster/fast/medium)", args.preset).lower()
+    if p_in in preset_choices:
+        args.preset = p_in
+
+    if audio_streams:
+        audio_mode = prompt_str("Audio mode (all/copy/first/select/none)", args.audio_mode).lower()
+        if audio_mode in {"all", "copy", "first", "select", "none"}:
+            args.audio_mode = audio_mode
+
+        if args.audio_mode == "select":
+            tracks_in = prompt_str("Audio track indices (comma separated, e.g. 0,1)", args.audio_tracks or "0")
+            args.audio_tracks = tracks_in
+
+        if args.audio_mode in {"all", "first", "select"}:
+            a_bitrate_default = str(args.audio_bitrate or PRESETS[args.quality]["audio_kbps"])
+            a_in = prompt_str("Audio bitrate kbps per track", a_bitrate_default)
+            args.audio_bitrate = int(a_in)
+    else:
+        args.audio_mode = "none"
+
+    wm_in = prompt_str("Watermark text (leave empty for none)", args.watermark or "TG - @VC_Movie")
+    args.watermark = wm_in if wm_in else None
+    if args.watermark:
+        pos_in = prompt_str("Watermark pos (bottom-right/bottom-left/top-right/top-left/random)", args.wm_pos).lower()
+        if pos_in in {"bottom-right", "bottom-left", "top-right", "top-left", "random"}:
+            args.wm_pos = pos_in
+        args.wm_min_dur = float(prompt_str("WM min duration (sec)", str(args.wm_min_dur)))
+        args.wm_max_dur = float(prompt_str("WM max duration (sec)", str(args.wm_max_dur)))
+
+    default_out = args.output or f"out_{args.quality}_{int(args.size_mb)}mb.mp4"
+    args.output = prompt_str("Output file path", default_out)
+
+    token_current = args.gofile_token or os.getenv("GOFILE_TOKEN") or ""
+    up_default = "gofile" if (args.uploader == "gofile" or token_current) else "none"
+    up_in = prompt_str("Uploader (gofile/none)", up_default).lower()
+    args.uploader = up_in if up_in in {"gofile", "none"} else "none"
+
+    if args.uploader == "gofile":
+        tok_in = prompt_str("Gofile token", token_current)
+        if tok_in:
+            args.gofile_token = tok_in
+        args.gofile_folder_name = prompt_str(
+            "Gofile folder name (auto-created)",
+            args.gofile_folder_name or f"{args.quality}_{int(args.size_mb)}mb",
+        )
+        del_in = prompt_str("Delete local file after upload? (y/n)", "y" if args.delete_after else "n").lower()
+        args.delete_after = del_in in {"y", "yes", "true", "1"}
+
+
+def build_audio_args(args, audio_streams: list[dict], default_kbps: int) -> tuple[list[str], float]:
+    if not audio_streams or args.audio_mode == "none":
+        return ["-an"], 0.0
+
+    selected_indices: list[int] = []
+    if args.audio_mode == "all":
+        selected_indices = [a["audio_idx"] for a in audio_streams]
+    elif args.audio_mode == "first":
+        selected_indices = [audio_streams[0]["audio_idx"]]
+    elif args.audio_mode == "select":
+        raw = (args.audio_tracks or "0").split(",")
+        for part in raw:
+            part = part.strip()
+            if part.isdigit():
+                idx = int(part)
+                if 0 <= idx < len(audio_streams) and idx not in selected_indices:
+                    selected_indices.append(idx)
+        if not selected_indices:
+            selected_indices = [audio_streams[0]["audio_idx"]]
+
+    map_args: list[str] = []
+    for idx in selected_indices:
+        map_args.extend(["-map", f"0:a:{idx}?"])
+
+    if args.audio_mode == "copy":
+        # Conservative estimate (~192k per copied track) so video bitrate doesn't get starved
+        return map_args + ["-c:a", "copy"], float(len(selected_indices) * 192)
+
+    kbps = args.audio_bitrate or default_kbps
+    return map_args + ["-c:a", "aac", "-b:a", f"{kbps}k"], float(len(selected_indices) * kbps)
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Stream-encode a direct video URL one quality at a time and upload."
+        description="Stream-encode a direct video URL interactively or via CLI flags."
     )
     parser.add_argument("url", help="Direct HTTP/HTTPS video URL")
+    parser.add_argument("gofile_token_pos", nargs="?", help="Optional Gofile token as 2nd positional arg")
+
     parser.add_argument("-q", "--quality", choices=list(PRESETS.keys()), default="720p")
     parser.add_argument(
         "-p", "--preset",
@@ -169,43 +293,62 @@ def main():
     parser.add_argument("-o", "--output", help="Output filename")
     parser.add_argument("--threads", type=int, default=0, help="Limit ffmpeg threads (0 = auto)")
 
+    # Audio options
+    parser.add_argument("--audio-mode", choices=["all", "copy", "first", "select", "none"], default="all")
+    parser.add_argument("--audio-tracks", help="Comma-separated audio indices for --audio-mode select")
+    parser.add_argument("--audio-bitrate", type=int, help="Audio bitrate in kbps per track (AAC modes)")
+
     # Watermark options
     parser.add_argument("--watermark", help="Watermark text (e.g. 'TG - @VC_Movie')")
     parser.add_argument("--wm-start", type=float, help="Fixed start time in seconds (omit for random)")
     parser.add_argument("--wm-duration", type=float, help="Fixed duration in seconds (omit for random)")
-    parser.add_argument("--wm-min-dur", type=float, default=15.0, help="Min random watermark duration (sec)")
-    parser.add_argument("--wm-max-dur", type=float, default=45.0, help="Max random watermark duration (sec)")
+    parser.add_argument("--wm-min-dur", type=float, default=15.0)
+    parser.add_argument("--wm-max-dur", type=float, default=45.0)
     parser.add_argument(
         "--wm-pos",
         choices=["bottom-right", "bottom-left", "top-right", "top-left", "random"],
         default="bottom-right",
     )
     parser.add_argument("--wm-font", help="Path to .ttf font file")
-    parser.add_argument("--wm-seed", type=int, help="Optional random seed for reproducibility")
+    parser.add_argument("--wm-seed", type=int, help="Optional random seed")
 
     # Upload options
     parser.add_argument("--uploader", choices=["none", "gofile"], default="none")
     parser.add_argument("--gofile-token", help="Gofile API token (overrides GOFILE_TOKEN env)")
     parser.add_argument("--gofile-folder-name", help="Custom folder name to create on Gofile")
-    parser.add_argument("--no-auto-folder", action="store_true", help="Do not create a new folder before upload")
-    parser.add_argument("--delete-after", action="store_true", help="Delete local output after upload succeeds")
+    parser.add_argument("--no-auto-folder", action="store_true")
+    parser.add_argument("--delete-after", action="store_true")
+    parser.add_argument("--non-interactive", action="store_true", help="Skip interactive prompts")
 
     args = parser.parse_args()
+
+    if args.gofile_token_pos and not args.gofile_token:
+        args.gofile_token = args.gofile_token_pos
+        if args.uploader == "none":
+            args.uploader = "gofile"
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         sys.exit("ffmpeg / ffprobe not found in PATH")
 
+    probed_duration, audio_streams = probe_media(args.url)
+    duration = args.duration if args.duration else probed_duration
+
+    if not args.non_interactive:
+        run_wizard(args, audio_streams, duration)
+
     prof = PRESETS[args.quality]
     target_mb = args.size_mb if args.size_mb else prof["default_mb"]
-    audio_kbps = prof["audio_kbps"]
     height = prof["height"]
 
-    duration = args.duration if args.duration else probe_duration(args.url)
-    v_kbps = calc_video_kbps(target_mb, duration, audio_kbps)
+    audio_args, audio_total_kbps = build_audio_args(args, audio_streams, prof["audio_kbps"])
+    v_kbps = calc_video_kbps(target_mb, duration, audio_total_kbps)
     maxrate = int(v_kbps * 1.15)
     bufsize = int(v_kbps * 2.0)
 
     out_file = args.output or f"out_{args.quality}_{int(target_mb)}mb.mp4"
+    out_dir = os.path.dirname(os.path.abspath(out_file))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
 
     vf, wm_meta = build_vf(
         height=height,
@@ -224,6 +367,7 @@ def main():
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-stats",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         "-i", args.url,
+        "-map", "0:v:0",
         "-vf", vf,
         "-c:v", "libx264",
         "-preset", args.preset,
@@ -231,7 +375,7 @@ def main():
         "-maxrate", f"{maxrate}k",
         "-bufsize", f"{bufsize}k",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+        *audio_args,
         "-movflags", "+faststart",
         "-y", out_file,
     ]
@@ -240,7 +384,7 @@ def main():
 
     print(
         f"[INFO] Quality={args.quality} | Target={target_mb}MB | "
-        f"Duration={duration:.1f}s | V={v_kbps}k A={audio_kbps}k | Preset={args.preset}"
+        f"Duration={duration:.1f}s | V={v_kbps}k | AudioBudget={audio_total_kbps:.0f}k | Preset={args.preset}"
     )
     if wm_meta:
         print(
